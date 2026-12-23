@@ -34,6 +34,9 @@ Paste lyrics, add chord screenshots (drag-drop, **Add images…**, or **Paste im
   splits ordinary words the same way (`C` + `hristmas`). Pieces are joined into words before
   anything is read as a chord, and the new chord goes back into the same pieces: the root stays
   full size and a raised sharp stays raised (`G#m` → `F#m`), or empties (`C#m` → `Bm`).
+- A sharp or flat that is new in the target key (`E` → `F#`) is set the way the chart sets its
+  others: in a chart with small raised accidentals it gets the same size and lift, read from the
+  chart itself; in a chart that writes them inline it stays inline. The `Key:` heading stays plain.
 - PDF: rewrites chord text, nudges following chords right if a chord gets wider (C→Bb), and fills in missing glyph widths (`b`, `#`) in the font's width table so nothing overlaps.
 - If the chord font is an embedded subset missing a symbol, the app warns — convert the .docx instead.
 

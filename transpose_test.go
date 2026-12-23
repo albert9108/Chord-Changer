@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestKeyFromLines(t *testing.T) {
 	cases := []struct {
@@ -409,5 +412,85 @@ func TestFallbackMetrics(t *testing.T) {
 		if got := c.tbl[c.ch]; got != c.want {
 			t.Errorf("width of %q = %d, want %d", c.ch, got, c.want)
 		}
+	}
+}
+
+// The chart's own raised sharp gives its proportions: 13pt on a 20pt chord,
+// raised 7pt.
+func TestDetectAccStyle(t *testing.T) {
+	l := newChartLine()
+	l.add("F6", 20, 100, "C")
+	l.add("F6", 13, 107, "#")
+	l.add("F6", 20, 100, "m")
+	st, ok := detectAccStyle(l.pw)
+	if !ok || !st.raised || st.size != 0.65 || st.rise != 0.35 {
+		t.Errorf("got %+v ok=%v, want raised 0.65 / 0.35", st, ok)
+	}
+	inline := newChartLine()
+	inline.add("F6", 20, 100, "C#m")
+	if _, ok := detectAccStyle(inline.pw); ok {
+		t.Error("a chart with inline sharps must not read as raised")
+	}
+}
+
+// A sharp the old chord did not have is set the way the chart sets its others:
+// raised in a raised chart, inline in an inline one. The Key: heading's note
+// stays plain either way.
+func TestNewAccidentalFollowsChart(t *testing.T) {
+	build := func(raised bool) (e, bm, key *run, pw *pageWork) {
+		l := newChartLine()
+		if raised {
+			l.pw.acc = accStyle{raised: true, size: 0.65, rise: 0.35}
+		}
+		e = l.add("F6", 20, 100, "E")
+		l.gap(40)
+		bm = l.add("F6", 20, 100, "Bm")
+		k := newChartLine()
+		k.pw = l.pw
+		k.add("F6", 12, 200, "Key: ").line = 1
+		key = k.add("F6", 12, 200, "E")
+		key.line = 1
+		return e, bm, key, l.pw
+	}
+	up := func(r *run) string {
+		var b strings.Builder
+		for i := range r.nw {
+			if r.up != nil && r.up[i] {
+				b.WriteByte('^')
+			} else {
+				b.WriteByte('_')
+			}
+		}
+		return b.String()
+	}
+
+	e, bm, key, pw := build(true)
+	pw.transposeRuns(2) // A to B
+	if e.nw != "F#" || up(e) != "_^" {
+		t.Errorf("raised chart, E: got %q %s, want F# with the # raised", e.nw, up(e))
+	}
+	if bm.nw != "C#m" || up(bm) != "_^_" {
+		t.Errorf("raised chart, Bm: got %q %s, want C#m with the # raised", bm.nw, up(bm))
+	}
+	if key.nw != "F#" || key.up != nil {
+		t.Errorf("Key heading: got %q %s, want a plain F#", key.nw, up(key))
+	}
+
+	e, bm, _, pw = build(false)
+	pw.transposeRuns(2)
+	if e.nw != "F#" || e.up != nil || bm.up != nil {
+		t.Errorf("inline chart: got %q %s / %q %s, want both inline", e.nw, up(e), bm.nw, up(bm))
+	}
+}
+
+// Raised stretches drop to the accidental size and rise, then restore both:
+// text state outlives ET, so the next block would inherit it.
+func TestShowOps(t *testing.T) {
+	r := &run{nw: "C#m", up: []bool{false, true, false}}
+	got := showOps(r.segments(), "F6", 20, accStyle{raised: true, size: 0.65, rise: 0.35},
+		func(s string) string { return s })
+	want := "(C) Tj /F6 13 Tf 7 Ts (#) Tj /F6 20 Tf 0 Ts (m) Tj "
+	if got != want {
+		t.Errorf("showOps:\n got %q\nwant %q", got, want)
 	}
 }

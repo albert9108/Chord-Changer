@@ -446,6 +446,11 @@ type run struct {
 	fb       bool          // write in the standard fallback font instead
 	fbBold   bool
 
+	up     []bool  // per byte of nw: set raised, as the chart's accidentals are
+	tfs    float64 // the Tf size operand; 0 means sz (Word's text space is unscaled)
+	showSt int     // span of the block's text-showing operators, absolute (Quartz)
+	showEn int
+
 	// Page x = ca*x + ce. Quartz places some runs by the Tm and others by the
 	// cm around them, so text-space x values from different runs are not
 	// comparable; only page x is. Zero ca means an ordinary run (identity).
@@ -534,6 +539,44 @@ type pageWork struct {
 	streams []Ref // content stream refs
 	fonts   map[string]*fontInfo
 	runs    []*run
+	acc     accStyle // how this chart sets its sharps and flats
+}
+
+// accStyle is how a chart sets the sharps and flats in its chords: raised and
+// smaller, as fractions of the chord's own size, or inline (raised false).
+type accStyle struct {
+	raised     bool
+	size, rise float64
+}
+
+// detectAccStyle looks for a sharp or flat set raised and smaller right after
+// a chord letter - Word sets C#m as C, a 13pt # raised 7pt, then m - and
+// returns that chart's proportions.
+func detectAccStyle(pw *pageWork) (accStyle, bool) {
+	rs := append([]*run(nil), pw.runs...)
+	sort.SliceStable(rs, func(i, j int) bool {
+		if rs[i].line != rs[j].line {
+			return rs[i].line < rs[j].line
+		}
+		return rs[i].px() < rs[j].px()
+	})
+	for i := 1; i < len(rs); i++ {
+		a, b := rs[i-1], rs[i]
+		if t := strings.TrimSpace(b.s); a.line != b.line || (t != "#" && t != "b") {
+			continue
+		}
+		if l := strings.TrimRight(a.s, " "); l == "" || l[len(l)-1] < 'A' || l[len(l)-1] > 'G' {
+			continue
+		}
+		if !pw.touching(a, b) || a.sz <= 0 || b.sz >= a.sz*0.9 {
+			continue
+		}
+		pts := a.sz * a.scale() // the chord's size in page points
+		if rise := (b.y - a.y) / pts; rise > 0.1 && rise < 0.8 {
+			return accStyle{raised: true, size: b.sz / a.sz, rise: rise}, true
+		}
+	}
+	return accStyle{}, false
 }
 
 func (d *PDF) loadPage(pg Page) (*pageWork, error) {
@@ -1151,8 +1194,92 @@ func (pw *pageWork) quartzRuns() {
 			xSt: m[2] + mt[10], xEn: m[2] + mt[11],
 			fSt: m[2] + mfi[2], fEn: m[2] + mfi[3],
 			lits: lits,
+			tfs:  num(body[mfi[4]:mfi[5]]),
 		})
+		r := pw.runs[len(pw.runs)-1]
+		r.showSt, r.showEn = showSpan(c, lits)
 	}
+}
+
+var reShowOp = regexp.MustCompile(`\bT[Jj]\b`)
+
+// showSpan is the stretch of a block holding its text: from the first string
+// (or the array around it) to the end of the show operator after the last.
+func showSpan(c string, lits []strLit) (int, int) {
+	st := lits[0].st
+	for k := st - 1; k >= 0; k-- {
+		if ch := c[k]; ch == '[' {
+			st = k
+			break
+		} else if !isPDFSpace(ch) {
+			break
+		}
+	}
+	en := lits[len(lits)-1].en
+	if loc := reShowOp.FindStringIndex(c[en:]); loc != nil {
+		en += loc[1]
+	}
+	return st, en
+}
+
+func (r *run) tfSize() float64 {
+	if r.tfs == 0 {
+		return r.sz
+	}
+	return r.tfs
+}
+
+// newWidth measures a run's new text, raised characters at their smaller size.
+func (pw *pageWork) newWidth(r *run) float64 {
+	if r.up == nil {
+		return pw.wd(r, r.nw)
+	}
+	var flat, raised []byte
+	for i := 0; i < len(r.nw); i++ {
+		if r.up[i] {
+			raised = append(raised, r.nw[i])
+		} else {
+			flat = append(flat, r.nw[i])
+		}
+	}
+	return pw.wd(r, string(flat)) + pw.wd(r, string(raised))*pw.acc.size
+}
+
+type textSeg struct {
+	s  string
+	up bool
+}
+
+func (r *run) segments() []textSeg {
+	var out []textSeg
+	for i := 0; i < len(r.nw); i++ {
+		up := r.up != nil && r.up[i]
+		if len(out) > 0 && out[len(out)-1].up == up {
+			out[len(out)-1].s += r.nw[i : i+1]
+		} else {
+			out = append(out, textSeg{r.nw[i : i+1], up})
+		}
+	}
+	return out
+}
+
+func fnum(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
+
+// showOps writes a run's text as show operators, dropping to the chart's
+// accidental size and rise for raised stretches and back after each, so the
+// next block starts from the state it expects. Text state survives ET.
+func showOps(segs []textSeg, font string, tfs float64, st accStyle, enc func(string) string) string {
+	var b strings.Builder
+	for _, g := range segs {
+		if g.up {
+			fmt.Fprintf(&b, "/%s %s Tf %s Ts ", font, fnum(tfs*st.size), fnum(tfs*st.rise))
+		}
+		b.WriteString("(" + escapePDF(enc(g.s)) + ") Tj ")
+		if g.up {
+			fmt.Fprintf(&b, "/%s %s Tf 0 Ts ", font, fnum(tfs))
+		}
+	}
+	return b.String()
 }
 
 func linesOf(pw *pageWork) []string {
@@ -1448,35 +1575,90 @@ func (pw *pageWork) transposeRuns(n int) {
 		if len(notes) == 0 {
 			continue
 		}
-		out := map[*run]*strings.Builder{}
-		for _, r := range rs {
-			out[r] = &strings.Builder{}
+		// A sharp or flat the old chord did not have has no slot of its own.
+		// On a chord line it is set the way the chart sets its others -
+		// raised and small in a chart that does that - so a chart never
+		// mixes the two. The Key: heading keeps its own plain style.
+		raiseNew := pw.acc.raised && isChordLine(string(text))
+		heading := map[int]bool{} // the note of a Key: heading, which stays plain
+		for _, m := range reKey.FindAllStringSubmatchIndex(string(text), -1) {
+			heading[m[2]] = true
 		}
-		put := func(r *run, s string) {
-			if r != nil {
-				out[r].WriteString(s)
+		type acc struct {
+			b  []byte
+			up []bool
+		}
+		out := map[*run]*acc{}
+		for _, r := range rs {
+			out[r] = &acc{}
+		}
+		put := func(r *run, s string, up bool) {
+			if r == nil {
+				return
+			}
+			o := out[r]
+			for i := 0; i < len(s); i++ {
+				o.b, o.up = append(o.b, s[i]), append(o.up, up)
 			}
 		}
 		for p := 0; p < len(text); {
 			t, ok := notes[p]
 			if !ok {
-				put(own[p], string(text[p]))
+				put(own[p], string(text[p]), false)
 				p++
 				continue
 			}
 			nn := NAMES[((IDX[t]+n)%12+12)%12]
-			put(own[p], nn[:1])
-			if len(t) == 2 && own[p+1] != own[p] {
-				put(own[p+1], nn[1:]) // the old accidental's run, raised or not
-			} else {
-				put(own[p], nn[1:])
+			put(own[p], nn[:1], false)
+			switch {
+			case len(t) == 2 && own[p+1] != own[p]:
+				put(own[p+1], nn[1:], false) // the old accidental's own run
+			case len(t) == 2:
+				put(own[p], nn[1:], false) // the old one was inline: so is this
+			default:
+				put(own[p], nn[1:], raiseNew && !heading[p])
 			}
 			p += len(t)
 		}
-		for r, b := range out {
-			r.nw = b.String()
+		for r, o := range out {
+			r.nw, r.up = string(o.b), nil
+			for _, u := range o.up {
+				if u {
+					r.up = o.up
+					break
+				}
+			}
 		}
 	}
+}
+
+// spliceShow rewrites a Quartz block like spliceRun, but replaces its whole
+// text-showing stretch, for text that changes size part-way through.
+func spliceShow(c string, r *run, show string) string {
+	type ed struct {
+		st, en int
+		s      string
+	}
+	eds := []ed{{r.showSt, r.showEn, show}}
+	if math.Abs(r.nx-r.x) > 1e-6 {
+		eds = append(eds, ed{r.xSt, r.xEn, strconv.FormatFloat(r.nx, 'f', 2, 64)})
+	}
+	if r.fb {
+		eds = append(eds, ed{r.fSt, r.fEn, fbFontName(r.fbBold)})
+	}
+	sort.Slice(eds, func(i, j int) bool { return eds[i].st < eds[j].st })
+	var sb strings.Builder
+	pos := r.st
+	for _, e := range eds {
+		if e.st < pos {
+			continue
+		}
+		sb.WriteString(c[pos:e.st])
+		sb.WriteString(e.s)
+		pos = e.en
+	}
+	sb.WriteString(c[pos:r.en])
+	return sb.String()
 }
 
 func spliceRun(c string, r *run, nb string) string {
@@ -1527,6 +1709,7 @@ func ConvertPDF(src []byte, n int) ([]byte, int, []string, error) {
 	// say what is wrong instead.
 	runs := 0
 	var readable []string
+	var style accStyle // the chart's way with sharps and flats, from any page
 	for _, pg := range pages {
 		pw, err := d.loadPage(pg)
 		if err != nil {
@@ -1534,6 +1717,9 @@ func ConvertPDF(src []byte, n int) ([]byte, int, []string, error) {
 		}
 		runs += len(pw.runs)
 		readable = append(readable, textLines(pw)...)
+		if !style.raised {
+			style, _ = detectAccStyle(pw)
+		}
 	}
 	if runs == 0 {
 		if !hasReadableText(readable) {
@@ -1553,6 +1739,7 @@ func ConvertPDF(src []byte, n int) ([]byte, int, []string, error) {
 		if err != nil {
 			return nil, 0, nil, err
 		}
+		pw.acc = style
 		pw.transposeRuns(n)
 		for _, r := range pw.runs {
 			if r.enc == nil || r.nw == r.s {
@@ -1587,7 +1774,7 @@ func ConvertPDF(src []byte, n int) ([]byte, int, []string, error) {
 				}
 				nxt := rs[i+1]
 				oend := r.px() + pw.wd(r, r.s)*k
-				nend := r.px() + shift + pw.wd(r, r.nw)*k
+				nend := r.px() + shift + pw.newWidth(r)*k
 				if math.Abs(nxt.px()-oend) < 1.5 {
 					shift = nend - oend
 				} else {
@@ -1623,13 +1810,32 @@ func ConvertPDF(src []byte, n int) ([]byte, int, []string, error) {
 					}
 					continue
 				}
-				t = spliceRun(c, r, nb)
+				if r.up != nil {
+					enc := func(s string) string {
+						if r.fb {
+							return s
+						}
+						b, _ := encodeRun(s, r.enc)
+						return b
+					}
+					font := r.font
+					if r.fb {
+						font = fbFontName(r.fbBold)
+					}
+					t = spliceShow(c, r, showOps(r.segments(), font, r.tfSize(), pw.acc, enc))
+				} else {
+					t = spliceRun(c, r, nb)
+				}
 			} else {
 				orig := c[r.st:r.en]
 				loc := reTm.FindStringIndex(orig)
 				t = orig[:loc[0]] + fmt.Sprintf("1 0 0 1 %.2f ", r.nx) + orig[loc[1]:]
 				tl := reTJ.FindStringIndex(t)
-				t = t[:tl[0]] + "[(" + escapePDF(r.nw) + ")] TJ" + t[tl[1]:]
+				show := "[(" + escapePDF(r.nw) + ")] TJ"
+				if r.up != nil {
+					show = showOps(r.segments(), r.font, r.tfSize(), pw.acc, func(s string) string { return s })
+				}
+				t = t[:tl[0]] + show + t[tl[1]:]
 			}
 			sb.WriteString(c[pos:r.st])
 			sb.WriteString(t)
