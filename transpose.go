@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // House spelling: only Bb is written as a flat. Db->C#, Eb->D#, Ab->G#.
@@ -34,10 +35,10 @@ func noteAt(s string, i int) string {
 	}
 	if i+1 < len(s) {
 		n := s[i+1]
-		if n == '#' {
-			return s[i : i+2]
-		}
-		if n == 'b' && !(i+2 < len(s) && s[i+2] >= 'a' && s[i+2] <= 'z') {
+		// In chord text a b straight after the letter is always a flat.
+		// Requiring it not to be followed by a lowercase letter read "Bbm"
+		// as B + "bm" and "Ebmaj7" as E + "bmaj7".
+		if n == '#' || n == 'b' {
 			return s[i : i+2]
 		}
 	}
@@ -444,7 +445,6 @@ type run struct {
 	lits     []strLit      // spans of the block's string operands, absolute
 	fb       bool          // write in the standard fallback font instead
 	fbBold   bool
-	blank    bool // emptied: its text moved into the first run of its word
 
 	// Page x = ca*x + ce. Quartz places some runs by the Tm and others by the
 	// cm around them, so text-space x values from different runs are not
@@ -1287,77 +1287,194 @@ func (d *PDF) addFallbackFont(pg Page, bold bool) bool {
 	return false
 }
 
-// transposeWord transposes one whole word. A "Key: G" heading is not chord
-// text, but the note in it still has to move with the song.
-func transposeWord(s string, n int) string {
-	if isChordText(s) {
-		return transposeText(s, n)
-	}
-	if m := reKey.FindStringSubmatchIndex(s); m != nil {
-		return s[:m[2]] + transposeText(s[m[2]:m[3]], n) + s[m[3]:]
-	}
-	return s
+// sameSetting reports whether two runs are set alike - same font, size and
+// baseline - so are parts of one word rather than a word and a superscript.
+func sameSetting(a, b *run) bool {
+	return a.font == b.font && math.Abs(a.sz-b.sz) <= 0.01 && math.Abs(a.y-b.y) <= 0.5
 }
 
-// quartzTranspose decides the new text for Quartz runs. Quartz breaks text at
-// arbitrary points - "Chorus" arrives as "C" then "horus" - so a block is only
-// a chord when the whole word around it is one, or the lone "C" gets
-// transposed into an "F". Touching blocks are joined, the word is transposed
-// as a unit, and the result goes into the first block with the rest emptied.
-func (pw *pageWork) quartzTranspose(n int) {
+// touching reports whether b starts where a ends, give or take a fraction of
+// a space. A run that is only spaces is a gap, never part of a word.
+func (pw *pageWork) touching(a, b *run) bool {
+	if strings.TrimSpace(a.s) == "" || strings.TrimSpace(b.s) == "" {
+		return false
+	}
+	k := a.scale()
+	sw := pw.wd(a, " ") * k
+	if sw <= 0 {
+		sw = a.sz * 0.25 * k
+	}
+	return b.px()-(a.px()+pw.wd(a, a.s)*k) <= 0.35*sw
+}
+
+// wordGroups joins a line's runs, in page order, into the words they spell.
+// Touching runs set alike are one word ("C" + "hristmas"). A raised sharp or
+// flat joins the chord before it, and the chord carries on after it, so Word's
+// "C" + raised "#" + "m" is one chord, C#m. A superscript extension such as
+// the 7 of Em7 is set differently and stays its own word.
+func (pw *pageWork) wordGroups(rs []*run) [][]*run {
+	var gs [][]*run
+	for i := 0; i < len(rs); {
+		g := []*run{rs[i]}
+		base := rs[i]
+		text := rs[i].s
+		j := i + 1
+		for ; j < len(rs); j++ {
+			cur := rs[j]
+			if !pw.touching(rs[j-1], cur) {
+				break
+			}
+			if sameSetting(base, cur) {
+				base = cur
+			} else if t := strings.TrimSpace(cur.s); (t != "#" && t != "b") || !isChordText(text) {
+				break
+			}
+			g = append(g, cur)
+			text += cur.s
+		}
+		gs = append(gs, g)
+		i = j
+	}
+	return gs
+}
+
+// isChordLine reports whether a line reads as a line of chords: enough of its
+// words are chords. Some words are neutral and count neither way - bare
+// numbers and symbols ("1.", "= 140"), section labels ("Intro:", "*Ending:")
+// and bracketed marks ("(4n)") - since they sit on chord lines as often as
+// anywhere. This is what keeps the A of "We Wish You A Merry Christmas" a
+// word while "*Ending: | G | Em7 (4n)" still reads as chords.
+func isChordLine(text string) bool {
+	chords, words := 0, 0
+	split := func(r rune) bool { return unicode.IsSpace(r) || r == '|' }
+	for _, tok := range strings.FieldsFunc(text, split) {
+		f := strings.Trim(tok, ":：()*")
+		if f == "" || strings.IndexFunc(f, unicode.IsLetter) < 0 {
+			continue
+		}
+		chord := false
+		if isChordText(f) {
+			_, chord = parseChord(f)
+		}
+		label := strings.HasSuffix(tok, ":") || strings.HasSuffix(tok, "：")
+		mark := strings.HasPrefix(tok, "(") && strings.HasSuffix(tok, ")")
+		if !chord && (label || mark) {
+			continue
+		}
+		words++
+		if chord {
+			chords++
+		}
+	}
+	return chords > 0 && chords*10 >= words*6
+}
+
+// noteSpans finds the notes to transpose in a line: every note of every chord
+// on a chord line; on any other line only the note of a "Key:" heading.
+// Keys are byte offsets into text.
+func noteSpans(text string) map[int]string {
+	spans := map[int]string{}
+	if isChordLine(text) {
+		isSep := func(c byte) bool {
+			return c == ' ' || c == '\t' || c == '|' || c == ':' || c == '(' || c == ')'
+		}
+		for a := 0; a < len(text); {
+			if isSep(text[a]) {
+				a++
+				continue
+			}
+			b := a
+			for b < len(text) && !isSep(text[b]) {
+				b++
+			}
+			if f := text[a:b]; isChordText(f) {
+				for i := 0; i < len(f); {
+					if t := noteAt(f, i); t != "" {
+						spans[a+i] = t
+						i += len(t)
+						continue
+					}
+					i++
+				}
+			}
+			a = b
+		}
+		return spans
+	}
+	for _, m := range reKey.FindAllStringSubmatchIndex(text, -1) {
+		if t := noteAt(text, m[2]); t != "" {
+			spans[m[2]] = t
+		}
+	}
+	return spans
+}
+
+// transposeRuns sets every run's new text for a shift of n semitones.
+//
+// Neither Word nor Quartz keeps a chord in one run - Word sets C#m as a C, a
+// raised #, and an m - and both split ordinary words the same way, so runs
+// are read as lines of words rather than one at a time. Read one at a time, a
+// lone C or A run passes for a chord: C#m became Bb#m, "Christmas" became
+// "Bbhristmas" and the lyric "We Wish You A" became "We Wish You G".
+//
+// Each new note is written back into the runs the old one came from: the
+// letter where the letter was and the sharp or flat where the old one was, so
+// a raised sharp stays raised (G#m to F#m) or empties (C#m to Bm) and the
+// root keeps its size.
+func (pw *pageWork) transposeRuns(n int) {
 	by := map[int][]*run{}
 	for _, r := range pw.runs {
+		r.nw = r.s
 		by[r.line] = append(by[r.line], r)
 	}
 	for _, rs := range by {
-		sort.Slice(rs, func(i, j int) bool { return rs[i].px() < rs[j].px() })
-		for i := 0; i < len(rs); {
-			var sb strings.Builder
-			sb.WriteString(rs[i].s)
-			j := i + 1
-			for j < len(rs) {
-				prev, cur := rs[j-1], rs[j]
-				if strings.TrimSpace(prev.s) == "" || strings.TrimSpace(cur.s) == "" {
-					break
-				}
-				k := prev.scale()
-				sw := pw.wd(prev, " ") * k
-				if sw <= 0 {
-					sw = prev.sz * 0.25 * k
-				}
-				if cur.px()-(prev.px()+pw.wd(prev, prev.s)*k) > 0.35*sw {
-					break
-				}
-				// Only blocks set the same way are parts of one word: a
-				// superscript "7" has its own font, size and baseline and is
-				// an extension, not part of the root. A raised sharp or flat
-				// is the exception - it is part of the chord, and leaving it
-				// out transposes the wrong note ("D/F#" read as "D/F").
-				if cur.font != prev.font || math.Abs(cur.sz-prev.sz) > 0.01 ||
-					math.Abs(cur.y-prev.y) > 0.5 {
-					if t := strings.TrimSpace(cur.s); (t != "#" && t != "b") || !isChordText(sb.String()) {
-						break
-					}
-				}
-				sb.WriteString(cur.s)
-				j++
+		sort.SliceStable(rs, func(i, j int) bool { return rs[i].px() < rs[j].px() })
+		var text []byte
+		var own []*run // which run each byte of text came from; nil for an added space
+		var last *run
+		for _, g := range pw.wordGroups(rs) {
+			if last != nil && !pw.touching(last, g[0]) &&
+				!strings.HasSuffix(last.s, " ") && !strings.HasPrefix(g[0].s, " ") {
+				text, own = append(text, ' '), append(own, nil)
 			}
-			word := sb.String()
-			if nw := transposeWord(word, n); nw != word {
-				// The whole word is written into its first block. That block
-				// now stands for the word, so it carries the old text too -
-				// otherwise the width comparison that spaces the line would
-				// weigh a whole chord against one fragment of it.
-				rs[i].s, rs[i].nw = word, nw
-				for _, r := range rs[i+1 : j] {
-					r.nw, r.blank = "", true
+			for _, r := range g {
+				for i := 0; i < len(r.s); i++ {
+					text, own = append(text, r.s[i]), append(own, r)
 				}
+			}
+			last = g[len(g)-1]
+		}
+		notes := noteSpans(string(text))
+		if len(notes) == 0 {
+			continue
+		}
+		out := map[*run]*strings.Builder{}
+		for _, r := range rs {
+			out[r] = &strings.Builder{}
+		}
+		put := func(r *run, s string) {
+			if r != nil {
+				out[r].WriteString(s)
+			}
+		}
+		for p := 0; p < len(text); {
+			t, ok := notes[p]
+			if !ok {
+				put(own[p], string(text[p]))
+				p++
+				continue
+			}
+			nn := NAMES[((IDX[t]+n)%12+12)%12]
+			put(own[p], nn[:1])
+			if len(t) == 2 && own[p+1] != own[p] {
+				put(own[p+1], nn[1:]) // the old accidental's run, raised or not
 			} else {
-				for _, r := range rs[i:j] {
-					r.nw = r.s
-				}
+				put(own[p], nn[1:])
 			}
-			i = j
+			p += len(t)
+		}
+		for r, b := range out {
+			r.nw = b.String()
 		}
 	}
 }
@@ -1436,14 +1553,7 @@ func ConvertPDF(src []byte, n int) ([]byte, int, []string, error) {
 		if err != nil {
 			return nil, 0, nil, err
 		}
-		quartz := len(pw.runs) > 0 && pw.runs[0].enc != nil
-		if quartz {
-			pw.quartzTranspose(n)
-		} else {
-			for _, r := range pw.runs {
-				r.nw = transposeText(r.s, n)
-			}
-		}
+		pw.transposeRuns(n)
 		for _, r := range pw.runs {
 			if r.enc == nil || r.nw == r.s {
 				continue
@@ -1461,9 +1571,6 @@ func ConvertPDF(src []byte, n int) ([]byte, int, []string, error) {
 		// push following text right when a chord got wider
 		by := map[int][]*run{}
 		for _, r := range pw.runs {
-			if r.blank {
-				continue // no longer drawn; its word is measured at its first block
-			}
 			by[r.line] = append(by[r.line], r)
 		}
 		for _, rs := range by {

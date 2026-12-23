@@ -210,61 +210,177 @@ func TestTextCTMs(t *testing.T) {
 	}
 }
 
-func TestTransposeWord(t *testing.T) {
+// A b straight after a note letter is a flat, whatever follows it.
+func TestFlatsBeforeLowercase(t *testing.T) {
 	for _, c := range []struct {
 		in   string
 		n    int
 		want string
 	}{
-		{"Em", 3, "Gm"},
-		{"D/F#", 3, "F/A"},
-		{"Key: G", 5, "Key: C"}, // the heading moves with the song
-		{"Chorus", 5, "Chorus"}, // a word that merely starts with a note does not
-		{"Intro:", 5, "Intro:"},
+		{"Bbm", 2, "Cm"},       // was C#bm: read as B + "bm"
+		{"Ebmaj7", 2, "Fmaj7"}, // was F#bmaj7
+		{"Abdim", 1, "Adim"},   // was A#bdim
+		{"Bb7", 2, "C7"},
+		{"Bb", -2, "G#"},
 	} {
-		if got := transposeWord(c.in, c.n); got != c.want {
-			t.Errorf("transposeWord(%q, %d) = %q, want %q", c.in, c.n, got, c.want)
+		if got := transposeText(c.in, c.n); got != c.want {
+			t.Errorf("transposeText(%q, %d) = %q, want %q", c.in, c.n, got, c.want)
 		}
 	}
 }
 
-// Quartz splits text at arbitrary points. These are the three shapes found in
-// real charts: a word split mid-way, a slash chord whose sharp is raised, and
-// a chord with a superscript extension.
-func TestQuartzTransposeGrouping(t *testing.T) {
-	pw := &pageWork{fonts: map[string]*fontInfo{
-		"TT12": {bold: true}, // no width table: falls back to the Arial metrics
+func TestIsChordLine(t *testing.T) {
+	for _, c := range []struct {
+		line string
+		want bool
+	}{
+		{"Intro: ||: C#m | F#m | D E | A :||", true},
+		{"*Ending: | G | Em7 (4n)", true}, // label and mark are neutral
+		{"| Am7 | D | G | G (4n)", true},
+		{"We Wish You A Merry Christmas", false},
+		{"1. We Wish You A Merry Christmas", false},
+		{"And A Happy New Year", false},
+		{"圣诞串歌 Christmas Carol", false},
+		{"Verse Chorus 1", false},
+	} {
+		if got := isChordLine(c.line); got != c.want {
+			t.Errorf("isChordLine(%q) = %v, want %v", c.line, got, c.want)
+		}
+	}
+}
+
+// chartLine lays runs out on one line the way a PDF does, each starting where
+// the last ended unless gap says otherwise.
+type chartLine struct {
+	pw *pageWork
+	at float64
+}
+
+func newChartLine() *chartLine {
+	return &chartLine{pw: &pageWork{fonts: map[string]*fontInfo{
+		"F6":   {bold: true}, // no width table: falls back to the Arial metrics
 		"TT14": {bold: true},
-	}}
-	w := func(font string, sz float64, s string) float64 {
-		return pw.wd(&run{font: font, sz: sz}, s)
-	}
-	at := 0.0
-	add := func(font string, sz, y float64, s string) *run {
-		r := &run{font: font, sz: sz, x: at, nx: at, y: y, s: s}
-		at += w(font, sz, s)
-		pw.runs = append(pw.runs, r)
-		return r
-	}
-	c := add("TT12", 12, 100, "C")
-	horus := add("TT12", 12, 100, "horus")
-	at += 40
-	df := add("TT12", 12, 100, "D/F")
-	sharp := add("TT14", 8, 103, "#")
-	at += 40
-	em := add("TT12", 12, 100, "Em")
-	seven := add("TT14", 8, 103, "7")
+	}}}
+}
 
-	pw.quartzTranspose(3)
+func (l *chartLine) add(font string, sz, y float64, s string) *run {
+	r := &run{font: font, sz: sz, x: l.at, nx: l.at, y: y, s: s}
+	l.at += l.pw.wd(r, s)
+	l.pw.runs = append(l.pw.runs, r)
+	return r
+}
 
-	if c.nw != "C" || horus.nw != "horus" {
-		t.Errorf("split word changed: %q %q, want it left alone", c.nw, horus.nw)
+func (l *chartLine) gap(w float64) { l.at += w }
+
+func nws(rs ...*run) []string {
+	var out []string
+	for _, r := range rs {
+		out = append(out, r.nw)
 	}
-	if df.nw != "F/A" || !sharp.blank || sharp.nw != "" {
-		t.Errorf("raised sharp: got %q + %q (blank=%v), want \"F/A\" with the sharp folded in", df.nw, sharp.nw, sharp.blank)
+	return out
+}
+
+func eq(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	if em.nw != "Gm" || seven.nw != "7" || seven.blank {
-		t.Errorf("superscript extension: got %q + %q, want \"Gm\" + \"7\" kept separate", em.nw, seven.nw)
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Word sets C#m as C, a raised 13pt #, and m. Read run by run, A to G turned it
+// into Bb#m. The new chord goes back into the same runs, so the raised slot
+// empties for Bm and keeps its sharp for F#m.
+func TestWordRaisedSharp(t *testing.T) {
+	l := newChartLine()
+	l.add("F6", 20, 100, "Intro: ")
+	c := l.add("F6", 20, 100, "C")
+	cs := l.add("F6", 13, 107, "#")
+	cm := l.add("F6", 20, 100, "m")
+	l.gap(40)
+	g := l.add("F6", 20, 100, "G")
+	gs := l.add("F6", 13, 107, "#")
+	gm := l.add("F6", 20, 100, "m")
+	l.gap(40)
+	a := l.add("F6", 20, 100, "A")
+
+	l.pw.transposeRuns(-2) // A to G
+
+	if got, want := nws(c, cs, cm), []string{"B", "", "m"}; !eq(got, want) {
+		t.Errorf("C#m: got %q, want %q", got, want)
+	}
+	if got, want := nws(g, gs, gm), []string{"F", "#", "m"}; !eq(got, want) {
+		t.Errorf("G#m: got %q, want %q (sharp stays in the raised run)", got, want)
+	}
+	if a.nw != "G" {
+		t.Errorf("A: got %q, want G", a.nw)
+	}
+}
+
+// Lyrics and titles are not chords, however they are split into runs.
+func TestLyricsAndTitlesUntouched(t *testing.T) {
+	for _, words := range [][]string{
+		{"We ", "Wish ", "You ", "A", " Merry ", "Christmas"}, // A in its own run
+		{"A", "nd ", "A", " Happy ", "New ", "Year"},          // "And" split after A
+		{"C", "hristmas ", "Carol"},                           // title split after C
+	} {
+		l := newChartLine()
+		var rs []*run
+		for _, w := range words {
+			rs = append(rs, l.add("F6", 24, 100, w))
+		}
+		l.pw.transposeRuns(-2)
+		for i, r := range rs {
+			if r.nw != words[i] {
+				t.Errorf("%q: run %q became %q", words, words[i], r.nw)
+			}
+		}
+	}
+}
+
+// The Key: heading is not a chord line, but its note moves with the song, even
+// when the note is a run of its own.
+func TestKeyHeading(t *testing.T) {
+	l := newChartLine()
+	l.add("F6", 12, 100, "= 140")
+	l.gap(300)
+	k := l.add("F6", 12, 100, "Key: ")
+	a := l.add("F6", 12, 100, "A")
+	l.pw.transposeRuns(-2)
+	if k.nw != "Key: " || a.nw != "G" {
+		t.Errorf("Key heading: got %q %q, want \"Key: \" \"G\"", k.nw, a.nw)
+	}
+}
+
+// Quartz breaks text at arbitrary points too. A word split mid-way stays a
+// word, a raised sharp is part of its chord, and a superscript extension stays
+// where and how it was.
+func TestQuartzSplits(t *testing.T) {
+	l := newChartLine()
+	l.add("F6", 12, 100, "| ")
+	df := l.add("F6", 12, 100, "D/F")
+	sharp := l.add("TT14", 8, 103, "#")
+	l.gap(40)
+	em := l.add("F6", 12, 100, "Em")
+	seven := l.add("TT14", 8, 103, "7")
+	l.gap(40)
+	c := l.add("F6", 12, 100, "C")
+	horus := l.add("F6", 12, 100, "horus")
+
+	l.pw.transposeRuns(3)
+
+	if got, want := nws(df, sharp), []string{"F/A", ""}; !eq(got, want) {
+		t.Errorf("D/F#: got %q, want %q", got, want)
+	}
+	if got, want := nws(em, seven), []string{"Gm", "7"}; !eq(got, want) {
+		t.Errorf("Em7: got %q, want %q", got, want)
+	}
+	if got, want := nws(c, horus), []string{"C", "horus"}; !eq(got, want) {
+		t.Errorf("split word: got %q, want %q", got, want)
 	}
 }
 

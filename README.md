@@ -26,7 +26,14 @@ Paste lyrics, add chord screenshots (drag-drop, **Add images…**, or **Paste im
 `C  C#  D  D#  E  F  F#  G  G#  A  Bb  B` — **Bb is the only flat**; Db→C#, Eb→D#, Ab→G#.
 
 ## What it changes
-- Only text runs made purely of chord symbols (`| C/G`, `Am7`, `(D/C)`, `Key: G`…). Lyrics, jianpu numbers, section labels untouched.
+- Only chords on chord lines, plus the note in the `Key:` heading. A chord line is one made
+  mostly of chords (`| C/G`, `Am7`, `(D/C)`); section labels (`Intro:`, `*Ending:`) and marks
+  like `(4n)` don't count against it. Lyrics, titles, jianpu numbers and labels are untouched —
+  the `A` of "We Wish You A Merry Christmas" stays an `A`.
+- A PDF keeps a chord in several pieces — Word sets `C#m` as `C`, a raised `#`, and `m` — and
+  splits ordinary words the same way (`C` + `hristmas`). Pieces are joined into words before
+  anything is read as a chord, and the new chord goes back into the same pieces: the root stays
+  full size and a raised sharp stays raised (`G#m` → `F#m`), or empties (`C#m` → `Bm`).
 - PDF: rewrites chord text, nudges following chords right if a chord gets wider (C→Bb), and fills in missing glyph widths (`b`, `#`) in the font's width table so nothing overlaps.
 - If the chord font is an embedded subset missing a symbol, the app warns — convert the .docx instead.
 
@@ -36,10 +43,8 @@ differently from Word's and are handled on their own path:
 
 - Each run sits in its own re-encoded font subset, so the character codes are not ASCII;
   the real text is read through the font's `/ToUnicode` map.
-- Quartz breaks text at arbitrary points ("Chorus" can arrive as `C` + `horus`), so
-  touching pieces are joined into words before anything is treated as a chord. A raised
-  sharp is folded into its chord (`D/F♯` → `F/A`), while a superscript extension like the
-  `7` in `Em⁷` stays where and how it was.
+- Quartz breaks text even more freely than Word; the same word joining applies (see above),
+  and a superscript extension like the `7` in `Em⁷` stays where and how it was.
 - A subset only carries the glyphs the document already used, so a new key often needs a
   letter that is not in the file at all (`B`, `b`, `#`). Those chords are re-set in
   Helvetica — one of the 14 standard PDF fonts every viewer has, metrically identical to
